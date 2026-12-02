@@ -7,6 +7,8 @@
 #include "Memory/Hooks/Hook.h"
 #include "Memory/Hooks/PresentHook.h"
 
+#include <mutex>
+
 #define SHADER_CACHE_MAX_ENTRIES 20
 
 using DWORD64 = unsigned long long;
@@ -69,32 +71,36 @@ namespace Hooks
 	void OverrideShader(OverrideShaderType shaderType, std::string_view shaderSrc)
 	{
 		static std::unordered_map<size_t, std::vector<BYTE>> shaderCache;
+		static std::mutex shaderCacheMutex;
 
-		auto hash   = std::hash<std::string_view>()(shaderSrc);
-		auto result = shaderCache.find(hash);
-		if (result == shaderCache.end())
+		auto hash = std::hash<std::string_view>()(shaderSrc);
+		{
+			std::lock_guard lock(shaderCacheMutex);
+			auto result = shaderCache.find(hash);
+			if (result != shaderCache.end())
+			{
+				ms_ShaderBytecode = result->second;
+				ms_ShaderType     = shaderType;
+				ms_RefreshShaders = true;
+				return;
+			}
+		}
 		{
 			auto future =
 			    std::async(std::launch::async,
-			               [&]()
+			               [shaderSrc = std::string(shaderSrc)]()
 			               {
-				               ID3DBlob *shader;
-				               ID3DBlob *errorMessages;
+				               ID3DBlob *shader        = nullptr;
+				               ID3DBlob *errorMessages = nullptr;
+				               std::vector<BYTE> shaderBytecode;
 				               HRESULT compileResult;
 				               if ((compileResult = D3DCompile(shaderSrc.data(), shaderSrc.size(), NULL, NULL, NULL,
 				                                               "main", "ps_4_0", 0, 0, &shader, &errorMessages))
 				                   == S_OK)
 				               {
 					               auto ptr = reinterpret_cast<BYTE *>(shader->GetBufferPointer());
-					               std::vector<BYTE> shaderBytecode;
 					               shaderBytecode.reserve(shader->GetBufferSize());
 					               std::copy(ptr, ptr + shader->GetBufferSize(), std::back_inserter(shaderBytecode));
-
-					               if (shaderCache.size() > SHADER_CACHE_MAX_ENTRIES)
-						               shaderCache.erase(shaderCache.begin());
-
-					               shaderCache[hash] = shaderBytecode;
-					               result            = shaderCache.find(hash);
 				               }
 				               else
 				               {
@@ -108,22 +114,32 @@ namespace Hooks
 						               std::copy(ptr, ptr + errorMessages->GetBufferSize(), std::back_inserter(buffer));
 
 						               LOG(buffer);
-						               return;
 					               }
 				               }
+
+				               if (shader)
+					               shader->Release();
+				               if (errorMessages)
+					               errorMessages->Release();
+				               return shaderBytecode;
 			               });
 
 			using namespace std::chrono_literals;
 			while (future.wait_for(0ms) != std::future_status::ready)
 				WAIT(0);
-		}
 
-		if (result != shaderCache.end())
-		{
-			ms_ShaderBytecode = result->second;
-			ms_ShaderType     = shaderType;
-			ms_RefreshShaders = true;
-		}
+			auto shaderBytecode = future.get();
+			if (!shaderBytecode.empty())
+			{
+				std::lock_guard lock(shaderCacheMutex);
+				if (shaderCache.size() > SHADER_CACHE_MAX_ENTRIES)
+					shaderCache.erase(shaderCache.begin());
+
+				shaderCache[hash] = std::move(shaderBytecode);
+				ms_ShaderBytecode = shaderCache[hash];
+				ms_ShaderType     = shaderType;
+				ms_RefreshShaders = true;
+			}
 	}
 
 	void ResetShader()
